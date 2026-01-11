@@ -2,7 +2,7 @@
 
 ## 1. Requirements
 
-- Windows 10 / Windows Server 2012 R2 или новее.   
+- Windows 10 / 11 / Windows Server 2012 R2 или новее.   
 - PowerShell 7.5+ (PS Core, `#requires -PSEdition Core`).   
 - Доступ к файлу базы Cameyo RDPMon (`RdpMon.db`).   
 - Интернет для автоматической загрузки LiteDB (можно отключить через параметр).   
