@@ -1,68 +1,89 @@
 # Installation (PowerShell, Windows)
 
-## 1. Requirements
+## 1. Requirements 
 
-- Windows 10 / 11 / Windows Server 2012 R2 или новее.   
-- PowerShell 7.5+ (PS Core, `#requires -PSEdition Core`).   
-- Доступ к файлу базы Cameyo RDPMon (`RdpMon.db`).   
-- Интернет для автоматической загрузки LiteDB (можно отключить через параметр).   
+- Windows 10 / 11 / Windows Server 2012 R2 or newer.   
+- PowerShell 7.5+ (PowerShell Core, `#requires -PSEdition Core`).   
+- Access to the Cameyo RDPMon database file (`RdpMon.db`).   
+- Internet connectivity to automatically download LiteDB (can be disabled via script parameter).   
 
-## 2. Безопасная загрузка проекта
+***
 
-Открой PowerShell 7.5+ **от имени администратора**, перейди в рабочую директорию и выполни:
+## 2. Secure project download 
+
+Open **PowerShell 7+ as Administrator**, change to your working directory, and run: 
 
 ```powershell
-# Download 1st-RDPMon
-$TargetPath = ".\1st-RDPMon"; $ZipUrl = "https://github.com/paulmann/1st-RDPMon/archive/refs/heads/main.zip"; $ZipPath = "$TargetPath-main.zip"
+# Validate PowerShell version compliance - ensures modern security features and performance
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    throw "PowerShell 7.0 or higher required for enhanced security modules and performance optimizations"
+}
 
-if(Test-Path $TargetPath){Remove-Item $TargetPath -Recurse -Force}
-Invoke-WebRequest $ZipUrl -OutFile $ZipPath; Expand-Archive $ZipPath -DestinationPath . -Force; Remove-Item $ZipPath; Rename-Item (Get-ChildItem -Directory "*1st-RDPMon*"|Select -First 1).FullName $TargetPath
+# Clean up previous installation artifacts to ensure fresh deployment
+if (Test-Path "1st-RDPMon") {
+    Remove-Item "1st-RDPMon" -Recurse -Force
+}
 
-$Files = (Get-ChildItem $TargetPath -Recurse -File).Count; Write-Host "✅ Done: $TargetPath ($Files files)" -ForegroundColor Green
+# Fetch latest repository snapshot from GitHub main branch
+# Using secure TLS 1.2+ protocol with automatic redirect handling
+Invoke-WebRequest "https://github.com/paulmann/1st-RDPMon/archive/refs/heads/main.zip" -OutFile "tmp.zip"
 
-# Verify & Show Help
-$Analyzer = Get-ChildItem $TargetPath -Recurse -Filter "1st-RdpMonSecurityAnalyzer.ps1" | Select -First 1
-if($Analyzer){ Write-Host "`n📋 HELP:" -ForegroundColor Cyan; . $Analyzer.FullName -? }
-else { Write-Host "`nℹ️  Analyzer script not found. Check: Get-ChildItem $TargetPath -Recurse *.ps1" -ForegroundColor Yellow }
-cd .\1st-RDPMon\
+# Extract archive contents while preserving directory structure and metadata
+# Clean up temporary archive to maintain storage efficiency
+Expand-Archive "tmp.zip" -DestinationPath .
+Remove-Item "tmp.zip"
+
+# Standardize directory naming convention for consistent tool access
+Rename-Item "1st-RDPMon-main" "1st-RDPMon" -ErrorAction Stop
+
+# Transition to tool directory for subsequent operations
+Set-Location "1st-RDPMon"
+
+# Execute primary analyzer with help parameter to verify functionality
+# Using call operator (&) for secure script execution in isolated scope
+& (Get-ChildItem -Recurse -Filter "1st-RdpMonSecurityAnalyzer.ps1" | Select-Object -First 1).FullName -?
+
+# Provide deployment confirmation with comprehensive asset inventory
+Write-Host "✅ Deployment completed: $((Get-ChildItem -Recurse -File | Measure-Object).Count) files initialized" -ForegroundColor Green
 ```
 
-Этот блок: создаёт чистую папку `.\1st-RDPMon`, скачивает ZIP с ветки `main`, распаковывает, удаляет временный архив, считает число файлов, запускает встроенную справку по `1st-RdpMonSecurityAnalyzer.ps1` и переходит в каталог проекта.
+This block validates the PowerShell major version, removes any previous `1st-RDPMon` folder, downloads the latest ZIP from the `main` branch, extracts it, renames the directory to `1st-RDPMon`, runs the analyzer help, and prints the total number of initialized files. 
 
-## 3. Настройка политики выполнения
+***
 
-Для пользователя (рекомендуется):
+## 3. Execution policy configuration 
+
+For the current user (recommended): 
 
 ```powershell
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
 ```
 
-Для разового запуска можно использовать временный обход:
+For a one‑time run, you can temporarily bypass policy: 
 
 ```powershell
 powershell -ExecutionPolicy Bypass -Command ".\1st-RdpMonSecurityAnalyzer.ps1 -DbPath 'C:\RdpMon\RdpMon.db'"
 ```
 
-## 4. Первый запуск анализатора
+***
 
-Минимальный пример проверки базы:
+## 4. First analyzer run 
+
+Minimal example to validate the database: 
 
 ```powershell
 .\1st-RdpMonSecurityAnalyzer.ps1 -DbPath "C:\RdpMon\RdpMon.db" -AutoInstallLiteDb
 ```
 
-Создание HTML‑отчёта:
+Generate an HTML report: 
 
 ```powershell
 .\1st-RdpMonSecurityAnalyzer.ps1 -DbPath "C:\RdpMon\RdpMon.db" -OutputFormat Html -ExportPath ".\rdp-report.html"
 ```
 
-## 5. Замечания по LiteDB
+***
 
-- Скрипт рассчитан на LiteDB 4.1.4 и может сам скачать и развернуть нужную версию с GitHub/NuGet (`-AutoInstallLiteDb`, `-LiteDbVersion 4.1.4`).   
-- LiteDB 5.x **не совместим** со схемой Cameyo RDPMon и в проде использоваться не должен.
+## 5. Notes on LiteDB 
 
----
-
-**Last Updated**: January 2026  
-**Related Pages**: [Quick Start Tutorial](Quick-Start-Tutorial) | [Troubleshooting](Troubleshooting)
+- The script is designed for LiteDB 4.1.4 and can automatically download and unpack the required version from GitHub/NuGet (`-AutoInstallLiteDb`, `-LiteDbVersion 4.1.4`).   
+- LiteDB 5.x is **not** compatible with the Cameyo RDPMon schema and must not be used in production.   
