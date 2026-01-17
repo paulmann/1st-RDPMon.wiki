@@ -39,7 +39,7 @@ This installs the latest stable PowerShell 7 and adds `pwsh` to your PATH.
    `PowerShell-<version>-win-x64.msi`.  
 3. Run the MSI, follow the wizard, and keep the options to add PowerShell to PATH and create a Start Menu shortcut.  
 
-After installation, start **PowerShell 7** either from the Start Menu (“PowerShell 7”) or by running `pwsh`.
+After installation, start PowerShell 7 from the Start Menu (“PowerShell 7”) using “Run as administrator”, or launch pwsh and re‑open it with elevated rights before running any installation or analyzer scripts.
 
 ***
 
