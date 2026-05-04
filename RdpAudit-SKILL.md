@@ -1,4 +1,4 @@
-# RdpAudit Developer Skill — Perplexity Computer
+# RdpAudit Developer Skill
 
 > **Purpose:** This skill file equips an AI coding agent with every professional .NET 8 pattern, Windows API technique, architectural rule, and quality standard required to implement the RdpAudit solution to production grade. Load this skill before writing any code. Follow every rule precisely — no shortcuts, no approximations.
 
