@@ -1,9 +1,12 @@
-# RdpAudit Developer Skill
-
-> **Purpose:** This skill file equips an AI coding agent with every professional .NET 8 pattern, Windows API technique, architectural rule, and quality standard required to implement the RdpAudit solution to production grade. Load this skill before writing any code. Follow every rule precisely — no shortcuts, no approximations.
-
-> **Purpose:** This skill file equips an AI coding agent with every professional .NET 8 pattern, Windows API technique, architectural rule, and quality standard required to implement the RdpAudit solution to production grade. Load this skill before writing any code. Follow every rule precisely — no shortcuts, no approximations.
-
+---
+name: rdpaudit-developer
+description: >
+  Professional .NET 8 skill for implementing the RdpAudit Windows service solution.
+  Use when asked to write, implement, code, or build the RdpAudit service,
+  RdpAudit configurator, Windows event monitoring service, RDP audit tool,
+  or any component described in the RdpAudit Technical Specification.
+  Covers Worker Service patterns, EventLogWatcher, EF Core + SQLite, Named Pipe IPC,
+  WinForms UI, P/Invoke, alert rules, security coding, resilience, and testing.
 ---
 
 ## 0. Agent Mindset
