@@ -1,5 +1,3 @@
-# RdpAudit Service - Technical Specification v1.0
-
 > **Purpose:** This document is a complete, self-contained specification for an AI coding agent (Perplexity Computer) to implement RdpAudit — a professional Windows RDP security monitoring solution. All architectural decisions, data models, event catalogs, API contracts, and implementation constraints are described herein. The agent must follow this specification precisely.
 
 ***
