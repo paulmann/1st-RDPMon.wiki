@@ -1,5 +1,7 @@
 > **Purpose:** This document is a complete, self-contained specification for an AI coding agent (Perplexity Computer) to implement RdpAudit — a professional Windows RDP security monitoring solution. All architectural decisions, data models, event catalogs, API contracts, and implementation constraints are described herein. The agent must follow this specification precisely.
 
+> **Version:** 2.0 — added full MITRE ATT\&CK coverage (T1563.002, T1550.002/003, T1546.008, T1003, T1572, T1098.002, T1133), Kerberos event layer (4768/4769/4770/4771), Object Access layer (4656/4657/4663), 20 alert rules, SACL configuration automation, `Address.IsPublicIp`, `RawEvent.AuthPackage`/`ObjectName`/`AccessMask` fields, LSASS RunAsPPL prerequisite check.
+
 ***
 
 ## 1. Project Overview
@@ -7,6 +9,8 @@
 ### 1.1 Goals
 
 RdpAudit captures, persists, and exposes the complete lifecycle of RDP security events on Windows 10/11 and Windows Server 2012 R2 / 2016 / 2022 / 2025. It extends and improves upon the open-source [Cameyo/rdpmon](https://github.com/cameyo/rdpmon) architecture with a push-based event pipeline, a normalized relational database, and a professional setup/management interface.
+
+The service provides full coverage of MITRE ATT&CK techniques relevant to RDP: T1110 (Brute Force), T1021.001 (RDP Lateral Movement), T1563.002 (RDP Session Hijacking), T1550.002 (Pass the Hash), T1550.003 (Pass the Ticket / Golden Ticket), T1546.008 (Accessibility Features/Sticky Keys), T1003 (LSASS Credential Dumping), T1572 (RDP Port Change), T1098.002 (Privileged Group Manipulation), T1133 (External Remote Services), T1136 (Create Account), T1053 (Scheduled Task Persistence), T1059 (Command/Script via RDP).
 
 ### 1.2 Deliverables
 
@@ -124,11 +128,13 @@ The service monitors ALL of the following events. Each event descriptor specifie
 
 | Channel | EventID | Description | LogonType Filter | Fields to Extract |
 |---------|---------|-------------|-----------------|-------------------|
-| `Security` | **4624** | Successful logon | Types 3, 7, 10 | SubjectUserName, TargetUserName, LogonType, IpAddress, LogonId, AuthPackage, WorkstationName |
+| `Security` | **4624** | Successful logon | Types 3, 7, 9, 10 | SubjectUserName, TargetUserName, LogonType, IpAddress, LogonId, **AuthPackage**, WorkstationName |
 | `Security` | **4625** | Failed logon | Types 3, 10 | TargetUserName, LogonType, IpAddress, FailureReason, Status, SubStatus, WorkstationName |
 | `Security` | **4648** | Explicit credential logon (RunAs/NLA) | All | SubjectUserName, TargetUserName, TargetServerName, IpAddress, LogonId |
 | `Security` | **4776** | NTLM credential validation | All | TargetUserName, Workstation, Status |
 | `Security` | **4672** | Special privileges assigned at logon | All | SubjectUserName, SubjectLogonId, PrivilegeList |
+
+> **Note (T1550.002 Pass the Hash):** EventID 4624 with LogonType=3 or LogonType=9 AND AuthPackage=`NTLM` is the primary indicator. Always extract and store the `AuthPackage` field for PtH correlation.
 
 ### 4.3 Session Lifecycle Layer
 
@@ -165,6 +171,10 @@ The service monitors ALL of the following events. Each event descriptor specifie
 | `Security` | **4689** | Process exited | SubjectUserName, ProcessName, ProcessId, ExitStatus |
 | `Security` | **4697** | Service installed | SubjectUserName, ServiceName, ServiceFileName, ServiceStartType |
 
+> **MITRE T1563.002 (RDP Session Hijacking):** Monitor EventID 4688 where `NewProcessName` ends with `tscon.exe` — this is the primary indicator of session theft. Also monitor `mstsc.exe` with `CommandLine` containing `/shadow` for unauthorized shadow session control. Correlate with EventID 24 (disconnect) on the same SessionId within 60 seconds.
+
+> **MITRE T1546.008 (Sticky Keys / Accessibility Features):** Monitor EventID 4688 where `ParentProcessName` = `winlogon.exe` AND `NewProcessName` ends with `cmd.exe` or `powershell.exe` — this indicates execution of a backdoor triggered from the Windows logon screen.
+
 ### 4.7 Persistence & Account Changes (Security Log)
 
 | Channel | EventID | Description | Fields to Extract |
@@ -198,6 +208,35 @@ The service monitors ALL of the following events. Each event descriptor specifie
 | `Microsoft-Windows-TerminalServices-RDPClient/Operational` | **1024** | RDP client connecting to server | ServerName |
 | `Microsoft-Windows-TerminalServices-RDPClient/Operational` | **1102** | RDP client got server IP | ServerIp |
 
+### 4.10 Kerberos Authentication (MITRE T1550.003 — Pass the Ticket)
+
+> Requires: Advanced Audit Policy → Account Logon → Kerberos Service Ticket Operations (Success + Failure), Kerberos Authentication Service (Success + Failure).
+
+| Channel | EventID | Description | Fields to Extract |
+|---------|---------|-------------|-------------------|
+| `Security` | **4768** | Kerberos TGT requested | TargetUserName, ClientAddress, TicketEncryptionType, Status |
+| `Security` | **4769** | Kerberos service ticket requested | TargetUserName, ClientAddress, **TicketEncryptionType**, ServiceName, Status |
+| `Security` | **4770** | Kerberos service ticket renewed | TargetUserName, ServiceName |
+| `Security` | **4771** | Kerberos pre-auth failed | ClientAddress, TargetUserName, FailureCode |
+
+> **Golden Ticket indicator:** EventID 4769 with `TicketEncryptionType = 0x17` (RC4-HMAC) on a domain that enforces AES (0x12/0x11) is a strong indicator of a forged ticket. Always store `TicketEncryptionType` as a dedicated field in the `Details` JSON.
+
+### 4.11 File/Registry Integrity (MITRE T1546.008, T1572, T1003)
+
+> Requires: Advanced Audit Policy → Object Access → File System (Success) + Registry (Success). SACL must be configured on monitored registry keys — see Section 8.3.
+
+| Channel | EventID | Description | Fields to Extract |
+|---------|---------|-------------|-------------------|
+| `Security` | **4656** | Object handle requested (process/file) | SubjectUserName, ObjectName, ObjectType, AccessMask, ProcessName |
+| `Security` | **4657** | Registry value modified | SubjectUserName, ObjectName, OldValue, NewValue, ProcessName |
+| `Security` | **4663** | Object accessed (file/process) | SubjectUserName, ObjectName, ObjectType, AccessMask, ProcessName |
+
+> **T1546.008 (Sticky Keys):** Monitor EventID 4657 where `ObjectName` contains `Image File Execution Options\sethc`, `\utilman`, `\osk.exe`, `\magnify.exe`, `\narrator.exe`, or `\displayswitch.exe`.
+
+> **T1572 (RDP Port Change):** Monitor EventID 4657 where `ObjectName` contains `Terminal Server\WinStations\RDP-Tcp` and `ValueName = PortNumber`.
+
+> **T1003 (LSASS Credential Dump):** Monitor EventID 4656 where `ObjectType = Process`, `ObjectName` contains `lsass.exe`, and `AccessMask` includes `0x10` (PROCESS_VM_READ) or `0x1FFFFF` (PROCESS_ALL_ACCESS). Also monitor EventID 4657 where `ObjectName` contains `Lsa` and `ValueName = RunAsPPL` for tamper detection.
+
 ***
 
 ## 5. Database Schema (SQLite, EF Core 8)
@@ -217,24 +256,27 @@ PRAGMA auto_vacuum = INCREMENTAL;
 ```csharp
 public class RawEvent
 {
-    public long Id { get; set; }             // AUTOINCREMENT
-    public int EventId { get; set; }          // e.g. 4624
-    public string Channel { get; set; }       // "Security", "Microsoft-Windows-TerminalServices-..."
-    public DateTime TimeUtc { get; set; }     // UTC, stored as TEXT ISO8601
-    public string? SourceIp { get; set; }     // Parsed IP or null
-    public string? UserName { get; set; }     // Domain\User or just User
+    public long Id { get; set; }              // AUTOINCREMENT
+    public int EventId { get; set; }           // e.g. 4624
+    public string Channel { get; set; }        // "Security", "Microsoft-Windows-TerminalServices-..."
+    public DateTime TimeUtc { get; set; }      // UTC, stored as TEXT ISO8601
+    public string? SourceIp { get; set; }      // Parsed IP or null
+    public string? UserName { get; set; }      // Domain\User or just User
     public string? Domain { get; set; }
-    public int? SessionId { get; set; }       // WTS session ID
-    public int? LogonType { get; set; }       // 3, 7, 10 etc.
-    public string? LogonId { get; set; }      // Hex logon ID (e.g. "0x4A32B1")
-    public string? Status { get; set; }       // NTSTATUS for 4625
-    public string? SubStatus { get; set; }    // Sub-status for 4625
-    public string? ProcessName { get; set; }  // For 4688/4689
-    public string? CommandLine { get; set; }  // For 4688 (if enabled)
-    public string? Details { get; set; }      // JSON blob: remaining event-specific fields
-    public bool Processed { get; set; }       // false until AlertWorker runs
-    public long? SessionFk { get; set; }      // FK → Session.Id (nullable)
-    public long? AddressFk { get; set; }      // FK → Address.Id (nullable)
+    public int? SessionId { get; set; }        // WTS session ID
+    public int? LogonType { get; set; }        // 3, 7, 9, 10 etc.
+    public string? LogonId { get; set; }       // Hex logon ID (e.g. "0x4A32B1")
+    public string? AuthPackage { get; set; }   // "Kerberos", "NTLM", "Negotiate" — for PtH detection
+    public string? Status { get; set; }        // NTSTATUS for 4625
+    public string? SubStatus { get; set; }     // Sub-status for 4625
+    public string? ProcessName { get; set; }   // For 4688/4689
+    public string? CommandLine { get; set; }   // For 4688 (if enabled)
+    public string? ObjectName { get; set; }    // For 4656/4657/4663 — file or registry path
+    public string? AccessMask { get; set; }    // For 4656/4663 — hex access mask
+    public string? Details { get; set; }       // JSON blob: remaining event-specific fields
+    public bool Processed { get; set; }        // false until AlertWorker runs
+    public long? SessionFk { get; set; }       // FK → Session.Id (nullable)
+    public long? AddressFk { get; set; }       // FK → Address.Id (nullable)
 }
 ```
 
@@ -244,6 +286,7 @@ public class RawEvent
 - `(LogonId, TimeUtc DESC)` — session correlation
 - `(SessionId, TimeUtc DESC)` — WTS session tracking
 - `(Processed, TimeUtc)` — alert processing queue
+- `(ObjectName, EventId)` — registry/file integrity queries
 
 ### 5.3 Entity: `Session`
 
@@ -291,6 +334,7 @@ public class Address
     public DateTime? BlockedAt { get; set; }
     public string? BlockReason { get; set; }
     public string? UserNames { get; set; }     // JSON array of seen usernames
+    public bool IsPublicIp { get; set; }       // T1133: true if not RFC1918/loopback/link-local
 }
 ```
 
@@ -298,6 +342,7 @@ public class Address
 - `(Ip)` — UNIQUE
 - `(ThreatScore DESC)`
 - `(IsBlocked)`
+- `(IsPublicIp, ThreatScore DESC)` — external RDP queries
 
 ### 5.5 Entity: `Alert`
 
@@ -311,9 +356,9 @@ public class Alert
     public string? SourceIp { get; set; }
     public string? UserName { get; set; }
     public string Message { get; set; }
-    public string? Details { get; set; }         // JSON context
+    public string? Details { get; set; }          // JSON context
     public bool Acknowledged { get; set; }
-    public long? TriggerEventId { get; set; }    // FK → RawEvent.Id
+    public long? TriggerEventId { get; set; }     // FK → RawEvent.Id
 }
 
 public enum AlertSeverity { Info = 0, Low = 1, Medium = 2, High = 3, Critical = 4 }
@@ -367,9 +412,10 @@ Both modules read from `%ProgramData%\RdpAudit\appsettings.json`. The service re
       ],
       "EnabledEventIds": [
         1149, 261, 131, 140,
-        4624, 4625, 4634, 4647, 4648, 4672, 4776,
+        4624, 4625, 4634, 4647, 4648, 4656, 4657, 4663, 4672, 4776,
         4688, 4689, 4697, 4698, 4699, 4700, 4701, 4702,
         4720, 4722, 4725, 4726, 4728, 4732, 4756,
+        4768, 4769, 4770, 4771,
         4778, 4779, 4800, 4801,
         21, 22, 23, 24, 25, 39, 40,
         302, 303,
@@ -379,7 +425,9 @@ Both modules read from `%ProgramData%\RdpAudit\appsettings.json`. The service re
       "FilterLocalAddresses": true,
       "TrackProcessCreation": true,
       "TrackScheduledTasks": true,
-      "TrackAccountChanges": true
+      "TrackAccountChanges": true,
+      "TrackKerberos": true,
+      "TrackObjectAccess": true
     },
     "Alerts": {
       "EnableBruteForceDetection": true,
@@ -389,6 +437,9 @@ Both modules read from `%ProgramData%\RdpAudit\appsettings.json`. The service re
       "BusinessHoursStart": "08:00",
       "BusinessHoursEnd": "20:00",
       "EnableNewUserAlert": true,
+      "EnableExternalRdpAlert": true,
+      "KerberosExpectedEncryptionType": "0x12",
+      "LsassAccessWhitelistProcesses": ["MsMpEng.exe", "SenseIR.exe", "csrss.exe"],
       "WhitelistIps": [],
       "WhitelistUsers": []
     },
@@ -437,13 +488,31 @@ builder.Services.AddSingleton<IBookmarkStore, BookmarkStore>();
 builder.Services.AddSingleton<IAlertRuleRegistry, AlertRuleRegistry>();
 builder.Services.AddSingleton<IFirewallService, WindowsFirewallService>();
 
-// Register all alert rules
+// -- Brute force & authentication
 builder.Services.AddSingleton<IAlertRule, BruteForceRule>();
+builder.Services.AddSingleton<IAlertRule, BruteForceNtlmRule>();
+builder.Services.AddSingleton<IAlertRule, PassTheHashRule>();
+builder.Services.AddSingleton<IAlertRule, GoldenTicketRule>();
+// -- Session & lateral movement
 builder.Services.AddSingleton<IAlertRule, OffHoursLoginRule>();
+builder.Services.AddSingleton<IAlertRule, ExternalRdpLoginRule>();
+builder.Services.AddSingleton<IAlertRule, RdpSessionHijackRule>();
+builder.Services.AddSingleton<IAlertRule, RapidReconnectRule>();
+builder.Services.AddSingleton<IAlertRule, UnknownIpSuccessRule>();
+// -- Privilege & process
 builder.Services.AddSingleton<IAlertRule, PrivilegedLoginRule>();
-builder.Services.AddSingleton<IAlertRule, NewAccountCreatedRule>();
-builder.Services.AddSingleton<IAlertRule, ScheduledTaskPersistenceRule>();
 builder.Services.AddSingleton<IAlertRule, ProcessAnomalyRule>();
+builder.Services.AddSingleton<IAlertRule, LsassAccessRule>();
+// -- Persistence & account
+builder.Services.AddSingleton<IAlertRule, ScheduledTaskPersistenceRule>();
+builder.Services.AddSingleton<IAlertRule, ScheduledTaskModifiedRule>();
+builder.Services.AddSingleton<IAlertRule, ServiceInstallRule>();
+builder.Services.AddSingleton<IAlertRule, NewAccountCreatedRule>();
+builder.Services.AddSingleton<IAlertRule, PrivilegedGroupChangeRule>();
+// -- Tampering & configuration
+builder.Services.AddSingleton<IAlertRule, StickyKeysBackdoorRule>();
+builder.Services.AddSingleton<IAlertRule, RdpPortChangedRule>();
+builder.Services.AddSingleton<IAlertRule, LsassPplTamperRule>();
 
 // Worker services
 builder.Services.AddHostedService<EventCollectorWorker>();
@@ -512,8 +581,26 @@ public class EventCollectorWorker : BackgroundService
   - Filter `SourceIp` values `"::1"`, `"127.0.0.1"`, `"-"`, `"0.0.0.0"`, `"LOCAL"` → set to `null`.
   - Parse `UserName` from `DOMAIN\User` format, store domain separately.
   - Normalize `LogonId` to lowercase hex string.
+  - Populate `Address.IsPublicIp`: `true` if IP is not in RFC1918 ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), not loopback, not link-local.
 - Session resolution: On EventID 21 (LogonSucceeded with non-null SourceIp), create a new `Session` record. On EventID 23/24/25/4634/4647, update the matching session's `DisconnectUtc`/`LogoffUtc`/`Status`. Match sessions by `WtsSessionId` + `Status == Active`.
-- Address resolution: For every non-null `SourceIp`, upsert `Address` record (increment FailCount/SuccessCount, update LastSeen, merge UserNames JSON array).
+- Address resolution: For every non-null `SourceIp`, upsert `Address` record (increment FailCount/SuccessCount, update LastSeen, merge UserNames JSON array, set IsPublicIp).
+
+**IP classification helper:**
+
+```csharp
+public static bool IsPublicIp(string ip)
+{
+    if (!IPAddress.TryParse(ip, out var addr)) return false;
+    if (IPAddress.IsLoopback(addr)) return false;
+    var bytes = addr.GetAddressBytes();
+    if (addr.AddressFamily == AddressFamily.InterNetworkV6)
+        return !addr.IsIPv6LinkLocal && !addr.IsIPv6SiteLocal;
+    return !(bytes[0] == 10
+        || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+        || (bytes[0] == 192 && bytes[1] == 168)
+        || (bytes[0] == 169 && bytes[1] == 254));
+}
+```
 
 ### 7.4 AlertWorker
 
@@ -541,27 +628,37 @@ public interface IAlertContext
 {
     Task<IEnumerable<RawEvent>> GetRecentByIpAsync(string ip, int count, TimeSpan window);
     Task<IEnumerable<RawEvent>> GetRecentByUserAsync(string user, int count, TimeSpan window);
+    Task<IEnumerable<RawEvent>> GetRecentBySessionIdAsync(int sessionId, int count, TimeSpan window);
     Task<Address?> GetAddressAsync(string ip);
     RdpAuditOptions Options { get; }
 }
 ```
 
-**Required Alert Rules:**
+**Required Alert Rules (21 total):**
 
-| RuleId | Trigger | Severity | Logic |
-|--------|---------|----------|-------|
-| `BRUTE_FORCE_01` | EventID 4625 | High | ≥ `BruteForceThreshold` failures from same IP within `BruteForceWindowMinutes` |
-| `BRUTE_FORCE_NTLM` | EventID 4776 | Medium | ≥ 20 NTLM failures from same workstation in 5 min |
-| `OFF_HOURS_LOGIN` | EventID 4624 Type 10 | Low | Logon time outside `BusinessHoursStart`–`BusinessHoursEnd` (if enabled) |
-| `PRIVILEGED_LOGIN` | EventID 4672 | Medium | SeDebugPrivilege or SeTcbPrivilege in PrivilegeList |
-| `NEW_ACCOUNT` | EventID 4720 | High | User account created |
-| `TASK_PERSISTENCE` | EventID 4698 | High | Scheduled task created |
-| `TASK_MODIFIED` | EventID 4702 | Medium | Scheduled task updated |
-| `SERVICE_INSTALL` | EventID 4697 | High | New service installed |
-| `ADMIN_GROUP_CHANGE` | EventID 4732 | High | Member added to Administrators local group |
-| `RAPID_RECONNECT` | EventID 24→25 | Medium | Disconnect + reconnect within 30s with different SourceIp |
-| `UNKNOWN_IP_SUCCESS` | EventID 4624 | Low | Successful login from IP with 0 previous successes but ≥5 failures |
-| `PROCESS_ANOMALY` | EventID 4688 | Medium | Process `cmd.exe`/`powershell.exe` created from parent `svchost.exe`/`mstsc.exe` |
+| RuleId | MITRE | Trigger | Severity | Logic |
+|--------|-------|---------|----------|-------|
+| `BRUTE_FORCE_01` | T1110 | EventID 4625 | High | >= `BruteForceThreshold` failures from same IP within `BruteForceWindowMinutes` |
+| `BRUTE_FORCE_NTLM` | T1110 | EventID 4776 | Medium | >= 20 NTLM failures from same workstation in 5 min |
+| `PASS_THE_HASH` | T1550.002 | EventID 4624 | High | LogonType IN (3,9) AND AuthPackage=`NTLM` AND no preceding 4648 with same LogonId within 5s AND SourceIp not in whitelist |
+| `GOLDEN_TICKET` | T1550.003 | EventID 4769 | Critical | TicketEncryptionType = `0x17` (RC4-HMAC) AND `KerberosExpectedEncryptionType` != `0x17` and != empty |
+| `OFF_HOURS_LOGIN` | T1133 | EventID 4624 Type 10 | Low | Logon time outside `BusinessHoursStart`-`BusinessHoursEnd` (if enabled) |
+| `EXTERNAL_RDP_LOGIN` | T1133 | EventID 1149 or 4624 Type 10 | Medium | `Address.IsPublicIp = true` AND `EnableExternalRdpAlert = true` |
+| `RDP_SESSION_HIJACK` | T1563.002 | EventID 4688 | Critical | `NewProcessName` ends with `tscon.exe` OR (`NewProcessName` ends with `mstsc.exe` AND `CommandLine` LIKE `%/shadow%`) |
+| `RAPID_RECONNECT` | T1563.002 | EventID 25 | Medium | Reconnect within 30s after EventID 24 on same SessionId with different SourceIp |
+| `UNKNOWN_IP_SUCCESS` | T1021.001 | EventID 4624 | Low | Successful login from IP with 0 previous successes but >= 5 failures |
+| `PRIVILEGED_LOGIN` | T1078 | EventID 4672 | Medium | `SeDebugPrivilege` or `SeTcbPrivilege` or `SeLoadDriverPrivilege` in PrivilegeList |
+| `PROCESS_ANOMALY` | T1059 | EventID 4688 | Medium | `cmd.exe`/`powershell.exe`/`wscript.exe`/`cscript.exe` created from parent `svchost.exe`, `mstsc.exe`, or `rdpclip.exe` |
+| `LSASS_ACCESS` | T1003 | EventID 4656 | Critical | `ObjectType=Process`, `ObjectName` LIKE `%lsass%`, `AccessMask` contains `0x10` or `0x1FFFFF`, AND `ProcessName` NOT IN `LsassAccessWhitelistProcesses` |
+| `TASK_PERSISTENCE` | T1053 | EventID 4698 | High | Scheduled task created |
+| `TASK_MODIFIED` | T1053 | EventID 4702 | Medium | Scheduled task updated |
+| `SERVICE_INSTALL` | T1543 | EventID 4697 | High | New service installed |
+| `NEW_ACCOUNT` | T1136 | EventID 4720 | High | User account created |
+| `PRIVILEGED_GROUP_CHANGE` | T1098.002 | EventID 4732 | High | `GroupName` IN (`Administrators`, `Remote Desktop Users`, `Remote Management Users`, `Network Configuration Operators`, `Backup Operators`) |
+| `STICKY_KEYS_BACKDOOR` | T1546.008 | EventID 4657 or 4688 | Critical | EventID 4657 WHERE `ObjectName` LIKE `%IFEO\sethc%` OR `%IFEO\utilman%` OR `%IFEO\osk.exe%`; OR EventID 4688 WHERE `ParentProcessName`=`winlogon.exe` AND `NewProcessName` IN (cmd, powershell, wscript) |
+| `RDP_PORT_CHANGED` | T1572 | EventID 4657 | Critical | `ObjectName` LIKE `%RDP-Tcp%` AND `ValueName`=`PortNumber` |
+| `LSASS_PPL_TAMPER` | T1003 | EventID 4657 | Critical | `ObjectName` LIKE `%\Lsa` AND `ValueName`=`RunAsPPL` |
+| `KERBEROS_SPRAY` | T1110 | EventID 4771 | High | >= 20 Kerberos pre-auth failures from same ClientAddress within 5 min |
 
 ### 7.5 IpcServerWorker
 
@@ -663,15 +760,17 @@ This page checks and displays all components required for the service to functio
 | 2 | **.NET 8 Runtime** | `Environment.Version` + registry `HKLM\SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.NETCore.App` | Link to download |
 | 3 | **PowerShell 7+** | Check `HKLM\SOFTWARE\Microsoft\PowerShellCore` or `pwsh.exe --version` via Process | Launch `winget install Microsoft.PowerShell` via `Process.Start` |
 | 4 | **Remote Desktop Services enabled** | `sc query TermService` — check `RUNNING` | `sc config TermService start= auto && net start TermService` |
-| 5 | **RDP port open (3389)** | `netstat -ano` or `System.Net.NetworkInformation.IPGlobalProperties.GetActiveTcpListeners()` | Display only |
+| 5 | **RDP port open (3389)** | `System.Net.NetworkInformation.IPGlobalProperties.GetActiveTcpListeners()` | Display only |
 | 6 | **Windows Firewall RDP rule** | `NetFwPolicy2.Rules` lookup for rule on port 3389 | Add rule via `NetFwTypeLib` COM |
 | 7 | **Security EventLog enabled** | `EventLog.Exists("Security")` | Always present on Windows |
-| 8 | **TerminalServices-LocalSessionManager/Operational log enabled** | `EventLogConfiguration("Microsoft-Windows-TerminalServices-LocalSessionManager/Operational").IsEnabled` | `wevtutil sl "..." /e:true` |
+| 8 | **TerminalServices-LocalSessionManager/Operational log enabled** | `EventLogConfiguration(...).IsEnabled` | `wevtutil sl "..." /e:true` |
 | 9 | **TerminalServices-RemoteConnectionManager/Operational log enabled** | Same approach | `wevtutil sl "..." /e:true` |
 | 10 | **RdpCoreTS/Operational log enabled** | Same approach | `wevtutil sl "..." /e:true` |
 | 11 | **Service account privileges** | Check service runs as `LocalSystem` or has `SeSecurityPrivilege` | Note displayed |
 | 12 | **RdpAudit data directory writable** | `Directory.CreateDirectory` + temp write test | Create directory with proper ACL |
 | 13 | **SQLite database accessible** | Attempt to open connection to DB file | Create DB (run migrations) |
+| 14 | **Object Access Auditing enabled** | `auditpol /get /subcategory:"File System"` and `"Registry"` — check Success enabled | `auditpol /set /subcategory:"File System" /success:enable` + `"Registry" /success:enable` |
+| 15 | **LSASS Protection (RunAsPPL)** | Read `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` → `RunAsPPL` = 1 | Write REG_DWORD `RunAsPPL = 1` (elevated, requires reboot) |
 
 **UI for each item:**
 - Status icon: ✅ (green check), ⚠️ (yellow warning), ❌ (red cross)
@@ -694,10 +793,14 @@ This page checks and controls all Windows audit policy settings and event log si
 | Special Logon | Success | `auditpol /set /subcategory:"Special Logon" /success:enable` |
 | Other Logon/Logoff Events | Success + Failure | `auditpol /set /subcategory:"Other Logon/Logoff Events" /success:enable /failure:enable` |
 | Credential Validation | Success + Failure | `auditpol /set /subcategory:"Credential Validation" /success:enable /failure:enable` |
+| Kerberos Authentication Service | Success + Failure | `auditpol /set /subcategory:"Kerberos Authentication Service" /success:enable /failure:enable` |
+| Kerberos Service Ticket Operations | Success + Failure | `auditpol /set /subcategory:"Kerberos Service Ticket Operations" /success:enable /failure:enable` |
 | Process Creation | Success | `auditpol /set /subcategory:"Process Creation" /success:enable` |
 | Process Termination | Success | `auditpol /set /subcategory:"Process Termination" /success:enable` |
 | Security System Extension | Success | `auditpol /set /subcategory:"Security System Extension" /success:enable` |
 | Other Object Access Events | Success | `auditpol /set /subcategory:"Other Object Access Events" /success:enable` |
+| File System | Success | `auditpol /set /subcategory:"File System" /success:enable` |
+| Registry | Success | `auditpol /set /subcategory:"Registry" /success:enable` |
 | User Account Management | Success + Failure | `auditpol /set /subcategory:"User Account Management" /success:enable /failure:enable` |
 | Security Group Management | Success | `auditpol /set /subcategory:"Security Group Management" /success:enable` |
 
@@ -705,13 +808,45 @@ This page checks and controls all Windows audit policy settings and event log si
 
 | Setting | Registry Path | Value | Fix Action |
 |---------|--------------|-------|-----------|
-| Process cmdline logging | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit` `ProcessCreationIncludeCmdLine_Enabled` = 1 | REG_DWORD = 1 | Write registry value |
+| Process cmdline logging | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit` → `ProcessCreationIncludeCmdLine_Enabled` | REG_DWORD = 1 | Write registry value |
+| LSASS Protection | `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` → `RunAsPPL` | REG_DWORD = 1 | Write registry value (requires reboot) |
+
+**SACL configuration (required for EventIDs 4656/4657/4663):**
+
+The Configurator must offer a `[Configure SACLs]` button that applies the following SACL settings via PowerShell (elevated). These SACLs are mandatory for T1546.008, T1572, and T1003 detection:
+
+```powershell
+# Apply SACL to IFEO registry key (T1546.008 Sticky Keys detection)
+$key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+$acl = Get-Acl $key
+$rule = New-Object System.Security.AccessControl.RegistryAuditRule(
+    "Everyone", "SetValue,CreateSubKey",
+    "ContainerInherit,ObjectInherit", "None", "Success")
+$acl.AddAuditRule($rule)
+Set-Acl $key $acl
+
+# Apply SACL to RDP-Tcp registry key (T1572 RDP Port Change detection)
+$key = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
+$acl = Get-Acl $key
+$rule = New-Object System.Security.AccessControl.RegistryAuditRule(
+    "Everyone", "SetValue", "None", "None", "Success")
+$acl.AddAuditRule($rule)
+Set-Acl $key $acl
+
+# Apply SACL to LSA registry key (T1003 LSASS PPL tamper detection)
+$key = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"
+$acl = Get-Acl $key
+$rule = New-Object System.Security.AccessControl.RegistryAuditRule(
+    "Everyone", "SetValue", "None", "None", "Success")
+$acl.AddAuditRule($rule)
+Set-Acl $key $acl
+```
 
 **Event Log size checks:**
 
 | Log | Minimum Size | Check | Fix |
 |-----|-------------|-------|-----|
-| Security | 512 MB | `EventLog.MaximumKilobytes` | Set to 524288 KB via `EventLog.MaximumKilobytes = 524288` |
+| Security | 512 MB | `EventLog.MaximumKilobytes` | Set to 524288 KB |
 | System | 64 MB | Same | Set to 65536 KB |
 
 Each row in the UI: status icon + description + current value + `[Apply]` button. `[Apply All]` button at bottom applies all pending fixes. All operations run elevated via UAC prompt (`runas`).
@@ -742,16 +877,21 @@ Form-based editor for `RdpAuditOptions` from `appsettings.json`. Fields:
 
 **Monitoring section:**
 - `CheckedListBox` for `EnabledChannels` (one per channel with description)
-- `CheckedListBox` for event ID groups (Authentication / Sessions / Processes / Persistence / Account Changes — each group enables/disables its event IDs)
+- `CheckedListBox` for event ID groups: Authentication / Sessions / Kerberos / Object Access / Processes / Persistence / Account Changes
 - Checkbox: `FilterLocalAddresses`
 - Checkbox: `TrackProcessCreation`
 - Checkbox: `TrackScheduledTasks`
 - Checkbox: `TrackAccountChanges`
+- Checkbox: `TrackKerberos`
+- Checkbox: `TrackObjectAccess`
 
 **Alerts section:**
 - Checkbox + NumericUpDown: `EnableBruteForceDetection` / `BruteForceThreshold` / `BruteForceWindowMinutes`
-- Checkbox + `TimePicker` × 2: `EnableOffHoursAlert` / `BusinessHoursStart` / `BusinessHoursEnd`
+- Checkbox + `TimePicker` x 2: `EnableOffHoursAlert` / `BusinessHoursStart` / `BusinessHoursEnd`
 - Checkbox: `EnableNewUserAlert`
+- Checkbox: `EnableExternalRdpAlert`
+- `TextBox`: `KerberosExpectedEncryptionType` (default `0x12`)
+- `TextBox` (comma-separated): `LsassAccessWhitelistProcesses`
 - `TextBox` (comma-separated): `WhitelistIps`
 - `TextBox` (comma-separated): `WhitelistUsers`
 
@@ -766,7 +906,7 @@ Form-based editor for `RdpAuditOptions` from `appsettings.json`. Fields:
 - `[Open Log Folder]` button
 - `[Open DB Folder]` button
 
-**Actions:** `[Save]` — serialize to JSON and write to `%ProgramData%\RdpAudit\appsettings.json`. If service is running, send `SaveSettings` via IPC so the service hot-reloads options via `IOptionsMonitor<T>`. `[Restore Defaults]` — reset to default values.
+**Actions:** `[Save]` — serialize to JSON and write to `%ProgramData%\RdpAudit\appsettings.json`. If service is running, send `SaveSettings` via IPC so the service hot-reloads via `IOptionsMonitor<T>`. `[Restore Defaults]` — reset to default values.
 
 ***
 
@@ -780,13 +920,13 @@ public class IpcClient : IDisposable
     public async Task<T?> SendAsync<T>(IpcCommand command, object? payload = null,
         CancellationToken ct = default)
     {
-        await using var pipe = new NamedPipeClientStream(".", PipeName, 
+        await using var pipe = new NamedPipeClientStream(".", PipeName,
             PipeDirection.InOut, PipeOptions.Asynchronous);
         await pipe.ConnectAsync(2000, ct);
-        var request = new IpcRequest 
-        { 
-            Command = command, 
-            Payload = payload != null ? JsonSerializer.Serialize(payload) : null 
+        var request = new IpcRequest
+        {
+            Command = command,
+            Payload = payload != null ? JsonSerializer.Serialize(payload) : null
         };
         var reqBytes = MessagePackSerializer.Serialize(request);
         await pipe.WriteAsync(BitConverter.GetBytes(reqBytes.Length), ct);
@@ -799,8 +939,7 @@ public class IpcClient : IDisposable
         if (!response.Success) throw new IpcException(response.Error);
         return response.Payload != null ? JsonSerializer.Deserialize<T>(response.Payload) : default;
     }
-    
-    // ServiceStatus is unreachable → return null (service not running)
+
     public async Task<bool> IsServiceReachableAsync() { ... }
 }
 ```
@@ -818,8 +957,6 @@ public class AuditPolicyManager
 
     public IEnumerable<AuditPolicyEntry> GetCurrentPolicy()
     {
-        // Run: auditpol /get /category:* /r
-        // Parse CSV output: skip header, extract columns
         var result = RunProcess("auditpol.exe", "/get /category:* /r");
         return ParseCsvOutput(result);
     }
@@ -839,15 +976,13 @@ public class AuditPolicyManager
 ```csharp
 public static void EnableEventLog(string channelName)
 {
-    // Method 1: Managed API
     var config = new EventLogConfiguration(channelName);
     if (!config.IsEnabled)
     {
         config.IsEnabled = true;
         config.SaveChanges();
     }
-    // Method 2: Fallback via wevtutil (elevated)
-    // RunElevated("wevtutil.exe", $"sl \"{channelName}\" /e:true");
+    // Fallback: RunElevated("wevtutil.exe", $"sl \"{channelName}\" /e:true");
 }
 ```
 
@@ -856,11 +991,9 @@ public static void EnableEventLog(string channelName)
 ```csharp
 public static string? GetPowerShellCoreVersion()
 {
-    // Check registry
     var regKey = Registry.LocalMachine.OpenSubKey(
         @"SOFTWARE\Microsoft\PowerShellCore\InstalledVersions");
-    if (regKey != null) { /* parse latest version */ }
-    // Check PATH
+    if (regKey != null) { /* parse latest version subkey */ }
     var pwsh = FindInPath("pwsh.exe");
     if (pwsh != null)
     {
@@ -868,6 +1001,25 @@ public static string? GetPowerShellCoreVersion()
         return output.Trim();
     }
     return null;
+}
+```
+
+### 10.4 SACL Status Check
+
+```csharp
+public static bool IsSaclConfigured(string registryPath)
+{
+    try
+    {
+        var key = Registry.LocalMachine.OpenSubKey(
+            registryPath.Replace("HKLM:\\", ""),
+            RegistryKeyPermissionCheck.ReadSubTree,
+            RegistryRights.ReadPermissions | RegistryRights.ReadKey);
+        if (key == null) return false;
+        var security = key.GetAccessControl(AccessControlSections.Audit);
+        return security.GetAuditRules(true, true, typeof(SecurityIdentifier)).Count > 0;
+    }
+    catch { return false; }
 }
 ```
 
@@ -908,7 +1060,7 @@ sc failure RdpAuditService reset= 3600 actions= restart/5000/restart/10000/resta
 
 Create `%ProgramData%\RdpAudit\` with:
 - `SYSTEM`: Full Control
-- `Builtin\Administrators`: Full Control  
+- `Builtin\Administrators`: Full Control
 - `Builtin\Users`: Read (for Configurator to open DB read-only)
 
 ### 11.4 EF Core Migrations
@@ -919,7 +1071,7 @@ On service first start, call `dbContext.Database.MigrateAsync()` before starting
 
 ## 12. Firewall Integration
 
-Re-use the existing `WinFirewall` class pattern from Cameyo, adapted for .NET 8. The `WindowsFirewallService` interface:
+The `WindowsFirewallService` interface:
 
 ```csharp
 public interface IFirewallService
@@ -937,8 +1089,6 @@ Auto-block logic (when `AutoBlockBruteForce = true`): called by `AlertWorker` af
 
 ## 13. Logging Strategy
 
-Serilog structured logging with context enrichment:
-
 ```csharp
 Log.Logger = new LoggerConfiguration()
     .Enrich.FromLogContext()
@@ -952,33 +1102,27 @@ Log.Logger = new LoggerConfiguration()
     .CreateLogger();
 ```
 
-Log format in service workers:
-```csharp
-_logger.LogInformation("EventCollector {Channel}: received EventID {EventId} for {UserName} from {SourceIp}",
-    channelName, eventId, userName, sourceIp);
-```
-
 ***
 
 ## 14. Security Considerations
 
-1. **Named Pipe ACL**: Restrict to `Builtin\Administrators` only — no non-admin access to pipe.
-2. **DB file ACL**: Service writes as SYSTEM; Configurator reads as admin user. Non-admin users have no DB access.
+1. **Named Pipe ACL**: Restrict to `Builtin\Administrators` only.
+2. **DB file ACL**: Service writes as SYSTEM; Configurator reads as admin user.
 3. **Settings file ACL**: `%ProgramData%\RdpAudit\appsettings.json` — write access for Administrators only.
-4. **No sensitive data logging**: Never log plaintext passwords. Event XML containing sensitive fields (`SubjectUserPassword` etc.) is stored in `Details` field without modification but the log output omits it.
-5. **Privilege**: Service runs as `LocalSystem`. The Configurator uses `runas`-elevation only for specific operations (audit policy, service install). Normal UI runs without elevation.
-6. **SQL injection**: EF Core with parameterized queries exclusively — never raw string SQL.
-7. **Event XML size limit**: Cap `Details` field at 64KB. Truncate with a warning if exceeded.
+4. **No sensitive data logging**: Never log plaintext passwords. Event XML stored in `Details` field without sanitization, but log output omits it.
+5. **Privilege**: Service runs as `LocalSystem`. The Configurator uses `runas`-elevation only for specific operations.
+6. **SQL injection**: EF Core with parameterized queries exclusively.
+7. **Event XML size limit**: Cap `Details` field at 64KB. Truncate with warning if exceeded.
 
 ***
 
 ## 15. Error Handling & Resilience
 
-- **EventLogWatcher failure**: Catch `EventLogException`, log, restart watcher after 30-second backoff. Maximum 10 retries then escalate to critical alert.
-- **DB write failure**: Catch `SqliteException`, retry with exponential backoff (100ms, 200ms, 400ms). After 5 failures, drop the batch and log as critical.
-- **IPC connection failure**: Configurator gracefully shows "Service unreachable" status — never throw to UI.
+- **EventLogWatcher failure**: Catch `EventLogException`, restart watcher after 30-second backoff. Max 10 retries.
+- **DB write failure**: Catch `SqliteException`, retry with exponential backoff (100ms, 200ms, 400ms). After 5 failures, drop the batch and log critical.
+- **IPC connection failure**: Configurator shows "Service unreachable" — never throw to UI.
 - **Channel full (backpressure)**: Log dropped event count every minute. Never block the EventLogWatcher thread.
-- **Bookmark corruption**: If bookmark XML fails to deserialize, fall back to `DateTime.UtcNow.AddDays(-1)` and log a warning.
+- **Bookmark corruption**: If bookmark XML fails to deserialize, fall back to `DateTime.UtcNow.AddDays(-1)`.
 
 ***
 
@@ -986,15 +1130,17 @@ _logger.LogInformation("EventCollector {Channel}: received EventID {EventId} for
 
 ### 16.1 Unit Tests (xUnit)
 
-- `AlertRuleTests`: Each alert rule tested with mock `IAlertContext`. Cover true-positive, false-positive, and threshold edge cases.
-- `EventNormalizerTests`: Parse sample EventRecord XML for each EventID in the catalog. Verify field extraction.
+- `AlertRuleTests`: Each of the 21 alert rules tested with mock `IAlertContext`. Cover true-positive, false-positive, and threshold edge cases.
+- `EventNormalizerTests`: Parse sample EventRecord XML for each EventID in the catalog. Verify field extraction including `AuthPackage`, `ObjectName`, `AccessMask`.
 - `AuditPolicyParserTests`: Parse sample `auditpol /r` CSV output.
 - `IpcSerializerTests`: Round-trip serialize/deserialize all message types via MessagePack.
+- `IpClassificationTests`: Verify `IsPublicIp()` for RFC1918, loopback, link-local, APIPA, and public ranges.
+- `SaclCheckTests`: Verify `IsSaclConfigured()` returns correct result for mocked registry paths.
 
 ### 16.2 Integration Tests
 
-- `DatabaseTests`: Use in-memory SQLite to verify EF Core schema, migrations, and bulk insert performance (target: 10,000 events in <2 seconds).
-- `BookmarkTests`: Verify bookmark save/load cycle across service restart simulation.
+- `DatabaseTests`: In-memory SQLite to verify schema, migrations, and bulk insert performance (target: 10,000 events in < 2 seconds).
+- `BookmarkTests`: Verify bookmark save/load across service restart simulation.
 
 ***
 
@@ -1003,27 +1149,57 @@ _logger.LogInformation("EventCollector {Channel}: received EventID {EventId} for
 Execute implementation in this order:
 
 1. `RdpAudit.Core`: Models, DbContext, migrations, config schema, IPC contracts
-2. `RdpAudit.Service`: Program.cs, EventCollectorWorker, EventProcessorWorker
-3. `RdpAudit.Service`: AlertWorker with all 12 alert rules
+2. `RdpAudit.Service`: Program.cs, EventCollectorWorker, EventProcessorWorker (incl. `IsPublicIp`)
+3. `RdpAudit.Service`: AlertWorker with all 21 alert rules
 4. `RdpAudit.Service`: IpcServerWorker, MaintenanceWorker
 5. `RdpAudit.Configurator`: MainForm shell + IpcClient
 6. `RdpAudit.Configurator`: PrerequisitesPage + AuditPolicyPage (read-only check first)
-7. `RdpAudit.Configurator`: ServicePage (status + actions)
-8. `RdpAudit.Configurator`: SettingsPage + all fix actions (elevated)
-9. Unit tests for alert rules and event normalization
-10. `publish.ps1` script for both binaries
+7. `RdpAudit.Configurator`: AuditPolicyPage — SACL configuration via PowerShell (elevated)
+8. `RdpAudit.Configurator`: ServicePage (status + actions)
+9. `RdpAudit.Configurator`: SettingsPage + all fix actions (elevated)
+10. Unit tests for all 21 alert rules and event normalization
+11. `publish.ps1` script for both binaries
 
 ***
 
 ## 18. Additional Notes for the AI Agent
 
 - **All code comments and identifiers must be in English.**
-- **All `string` literals shown to the user in the Configurator must be in English.**
+- **All string literals shown to the user in the Configurator must be in English.**
 - Use `CancellationToken` throughout — all async methods accept and honor it.
 - Use `ILogger<T>` injected via DI — no `static` log calls in workers.
 - All `DateTime` values stored and processed in UTC. Display local time only in the Configurator UI.
-- Apply `[DebuggerStepThrough]` to all IPC message boilerplate.
 - The service binary must support both `--console` argument (runs as console app for debugging) and normal service mode. Detect via `WindowsServiceHelpers.IsWindowsService()`.
 - Use `System.Text.Json` for JSON (not Newtonsoft). Use `JsonSerializerOptions` with `PropertyNamingPolicy = JsonNamingPolicy.CamelCase`.
-- All P/Invoke declarations go in `RdpAudit.Core/Interop/NativeMethods.cs` with `[DllImport]` and proper `SafeHandle` usage.
-- EventRecord XML field access: always use `evt.Properties[index].Value` with bounds checking. Index values vary by OS version — prefer XPath extraction via `XmlDocument` for reliability.
+- All P/Invoke declarations go in `RdpAudit.Core/Interop/NativeMethods.cs`.
+- EventRecord XML field access: always use `evt.Properties[index].Value` with bounds checking. Prefer XPath extraction via `XmlDocument` for reliability across OS versions.
+- For `PASS_THE_HASH` rule: mark alert Details with `"heuristic": true` — the absence of EventID 4648 is a heuristic, not a guarantee.
+- For `GOLDEN_TICKET` rule: disable the check entirely if `KerberosExpectedEncryptionType` is empty — the domain may use mixed encryption types.
+- For `LSASS_ACCESS` rule: false positives from AV/EDR are common. Always check `ProcessName` against `LsassAccessWhitelistProcesses` before firing.
+
+***
+
+## 19. MITRE ATT&CK Coverage Matrix
+
+| MITRE ID | Technique | EventIDs Used | Alert Rule(s) | Coverage |
+|----------|-----------|--------------|---------------|----------|
+| T1110.001 | Brute Force — Password Guessing | 4625 | `BRUTE_FORCE_01` | Full |
+| T1110.002 | Brute Force — Password Spraying | 4625, 4776 | `BRUTE_FORCE_01`, `BRUTE_FORCE_NTLM` | Full |
+| T1110.003 | Brute Force — Kerberospraying | 4771 | `KERBEROS_SPRAY` | Full |
+| T1021.001 | Remote Desktop Protocol | 4624 Type 10, 1149, 21 | `EXTERNAL_RDP_LOGIN`, `UNKNOWN_IP_SUCCESS` | Full |
+| T1563.002 | RDP Session Hijacking (tscon) | 4688, 24→25 | `RDP_SESSION_HIJACK`, `RAPID_RECONNECT` | Full |
+| T1550.002 | Pass the Hash | 4624 NTLM LogonType 3/9 | `PASS_THE_HASH` | Heuristic |
+| T1550.003 | Pass the Ticket / Golden Ticket | 4769 RC4 | `GOLDEN_TICKET` | Heuristic |
+| T1546.008 | Sticky Keys / Accessibility Features | 4657 IFEO, 4688 winlogon parent | `STICKY_KEYS_BACKDOOR` | Full |
+| T1003.001 | Credential Dumping — LSASS Memory | 4656 lsass AccessMask | `LSASS_ACCESS` | Full |
+| T1003 | LSASS PPL Protection Tamper | 4657 RunAsPPL | `LSASS_PPL_TAMPER` | Full |
+| T1572 | Protocol Tunneling — RDP Port | 4657 PortNumber | `RDP_PORT_CHANGED` | Full |
+| T1098.002 | Account Manipulation — RDP Group | 4732 Remote Desktop Users | `PRIVILEGED_GROUP_CHANGE` | Full |
+| T1133 | External Remote Services | 1149, 4624 public IP | `EXTERNAL_RDP_LOGIN` | Full |
+| T1136 | Create Account | 4720 | `NEW_ACCOUNT` | Full |
+| T1053.005 | Scheduled Task Persistence | 4698, 4702 | `TASK_PERSISTENCE`, `TASK_MODIFIED` | Full |
+| T1543.003 | Create/Modify System Service | 4697 | `SERVICE_INSTALL` | Full |
+| T1059 | Command/Script Execution via RDP | 4688 parent=mstsc/rdpclip | `PROCESS_ANOMALY` | Full |
+| T1078 | Valid Accounts — Privileged | 4672 | `PRIVILEGED_LOGIN` | Full |
+| T1040 | Network Sniffing | — | Not covered | Network-level only (IDS required) |
+| T1557 | AiTM / NTLM Relay | — | Not covered | Network-level only (IDS required) |
